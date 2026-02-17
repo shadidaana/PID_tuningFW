@@ -1,0 +1,9 @@
+Debug/
+*.o
+*.d
+*.su
+*.map
+*.elf
+*.list
+*.cyclo
+*.obj
