@@ -11,6 +11,7 @@
 #include <stdio.h>
 
 #include "relay_tuner.h"
+#include "ai_tuner.h"
 #include <math.h>
 
 #define TWO_PI 6.28318530718f
@@ -27,6 +28,14 @@ volatile TuneStatus g_tune_status = TUNE_STATUS_NONE;
 
 RelayTuneConfig g_tune_cfg;
 RelayTuneState  g_tune;
+
+AITuneConfig g_ai_cfg;
+AITuneState  g_ai_tune;
+
+// Internal sequence counter for the synthetic STEP command TUNE=AI issues
+// itself (kept far away from the small SEQ values the GUI's response
+// commands normally use, to avoid ever colliding with a real one).
+static uint32_t s_ai_internal_seq = 0xF0000000u;
 
 
 
@@ -164,13 +173,33 @@ static CdcCmdStatus Process_Line(CdcCmdState *state, const char *line)
   }
 
   if (strncmp(line, "TUNE=RELAY", 10) == 0) {
+    if (g_ai_tune.active) {
+      // AI-tuner step response already owns the setpoint/loop; refuse.
+      return CDC_CMD_ERR;
+    }
+
     float sp, fs, d, h, pvmin, pvmax;
     int cyc;
+    char rule_str[8] = {0};
+    TuneRule rule = TUNE_RULE_TL;
+    int parsed = 0;
 
+    // Preferred format: TUNE=RELAY,METHOD=ZN,SP=...,FS=...,...
     if (sscanf(line,
+               "TUNE=RELAY,METHOD=%7[^,],SP=%f,FS=%f,D=%f,H=%f,CYC=%d,PV_MIN=%f,PV_MAX=%f",
+               rule_str, &sp, &fs, &d, &h, &cyc, &pvmin, &pvmax) == 8) {
+      rule = (strcmp(rule_str, "ZN") == 0) ? TUNE_RULE_ZN : TUNE_RULE_TL;
+      parsed = 1;
+    }
+    // Legacy format (no METHOD field): TUNE=RELAY,SP=...,FS=...,... -> defaults to TL
+    else if (sscanf(line,
                "TUNE=RELAY,SP=%f,FS=%f,D=%f,H=%f,CYC=%d,PV_MIN=%f,PV_MAX=%f",
                &sp, &fs, &d, &h, &cyc, &pvmin, &pvmax) == 7) {
+      rule = TUNE_RULE_TL;
+      parsed = 1;
+    }
 
+    if (parsed) {
       g_tune_cfg.setpoint = sp;
       g_tune_cfg.fs_pct = fs;
       g_tune_cfg.d_pct = d;
@@ -178,6 +207,7 @@ static CdcCmdStatus Process_Line(CdcCmdState *state, const char *line)
       g_tune_cfg.cycles = (uint8_t)cyc;
       g_tune_cfg.pv_min = pvmin;
       g_tune_cfg.pv_max = pvmax;
+      g_tune_cfg.rule = rule;
 
       RelayTune_Start(&g_tune);
       g_tune_status = TUNE_STATUS_START;
@@ -186,8 +216,56 @@ static CdcCmdStatus Process_Line(CdcCmdState *state, const char *line)
     return CDC_CMD_ERR;
   }
 
+  if (strncmp(line, "TUNE=AI", 7) == 0) {
+    extern uint8_t g_ai_nn_ready;
+    if (!g_ai_nn_ready) {
+      // pid_nn_init() failed (or was never reached) at startup - every
+      // pid_nn_run_raw() call would fail too, so fail fast here instead
+      // of running a full step test for nothing.
+      return CDC_CMD_ERR;
+    }
+    if (g_tune.active) {
+      // Relay experiment already owns the loop; refuse rather than fight it.
+      return CDC_CMD_ERR;
+    }
+
+    float sp, timeout, band, hold;
+    int got_full = (sscanf(line, "TUNE=AI,SP=%f,TIMEOUT=%f,BAND=%f,HOLD=%f",
+                            &sp, &timeout, &band, &hold) == 4);
+
+    if (!got_full) {
+      // Allow a bare SP=, falling back to the last-used (or default) knobs.
+      if (sscanf(line, "TUNE=AI,SP=%f", &sp) != 1) {
+        return CDC_CMD_ERR;
+      }
+      timeout = g_ai_cfg.timeout_sec;
+      band = g_ai_cfg.settle_band_pct;
+      hold = g_ai_cfg.settle_hold_sec;
+    }
+
+    ESTOP_Clear();
+
+    g_ai_cfg.target_pv = sp;
+    g_ai_cfg.timeout_sec = timeout;
+    g_ai_cfg.settle_band_pct = band;
+    g_ai_cfg.settle_hold_sec = hold;
+
+    // Drive the setpoint to SP via the existing response generator, exactly
+    // like a STEP= command would, so the current PID gains produce a real
+    // closed-loop step response for AITune_Update() to measure.
+    state->resp.type = RESP_STEP;
+    state->resp.a = sp;
+    state->resp.time = 0.0f;
+    state->resp.seq = ++s_ai_internal_seq;
+
+    AITune_Start(&g_ai_tune, &g_ai_cfg);
+    g_tune_status = TUNE_STATUS_START;
+    return CDC_CMD_OK;
+  }
+
   if (strcmp(line, "TUNE=STOP") == 0) {
     RelayTune_Stop(&g_tune);
+    AITune_Stop(&g_ai_tune);
     return CDC_CMD_OK;
   }
 
@@ -329,7 +407,3 @@ float Response_Update(ResponseState *st, float Ts)
   st->elapsed += Ts;
   return out;
 }
-
-
-
-

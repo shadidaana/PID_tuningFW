@@ -27,6 +27,10 @@
 #include "cdc_cmd_parser.h"
 #include "response_gen.h"
 #include "relay_tuner.h"
+#include "ai_tuner.h"
+
+
+#include "pid_nn_wrapper.h"
 
 /* USER CODE END Includes */
 
@@ -54,6 +58,8 @@ typedef struct {
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+CRC_HandleTypeDef hcrc;
+
 TIM_HandleTypeDef htim3;
 TIM_HandleTypeDef htim4;
 
@@ -66,6 +72,7 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_TIM4_Init(void);
 static void MX_TIM3_Init(void);
+static void MX_CRC_Init(void);
 /* USER CODE BEGIN PFP */
 void CDC_Send_TargetActual(float target, float actual);
 void CDC_Collect_TargetActual(float target, float actual);
@@ -120,6 +127,10 @@ static volatile uint32_t t0_ms = 0;
 extern  RelayTuneConfig g_tune_cfg;
 extern  RelayTuneState  g_tune;
 extern volatile TuneStatus g_tune_status;
+
+extern  AITuneConfig g_ai_cfg;
+extern  AITuneState  g_ai_tune;
+
 
 /* Motor emulator*/
 //typedef struct {
@@ -188,10 +199,19 @@ void CDC_Send_TargetActual(float target, float actual)
   CDC_Transmit_FS((uint8_t *)msg, (uint16_t)len);
 }
 
+// Set once at startup: true only if the embedded NN model initialized
+// successfully. TUNE=AI is refused while this is false, since every call
+// to pid_nn_run_raw() would otherwise fail on an uninitialized network.
+uint8_t g_ai_nn_ready = 0;
+
 void Init_Tuner(void)
 {
   RelayTune_Init(&g_tune_cfg);
   RelayTune_Stop(&g_tune);
+  AITune_Init(&g_ai_cfg);
+  AITune_Stop(&g_ai_tune);
+
+  g_ai_nn_ready = (pid_nn_init() == 0);
 }
 
 void Init_App(void)
@@ -230,15 +250,16 @@ void Control_Loop(float Ts)
     float u = 0;
     int res = RelayTune_Update(&g_tune, &g_tune_cfg, actual, t_sec, &u, &Ku, &Pu);
 
-    if (res) {
+    if (res == 1) {
       float Kp, Ki, Kd;
-      TL_FromKuPu(Ku, Pu, &Kp, &Ki, &Kd);
+      PID_FromKuPu(g_tune_cfg.rule, Ku, Pu, &Kp, &Ki, &Kd);
       pid.Kp = Kp; pid.Ki = Ki; pid.Kd = Kd;
       Send_Tune_Ok(Ku, Pu, Kp, Ki, Kd);
       RelayTune_Stop(&g_tune);
     }
-    else if (res < 0) {
+    else if (res == -1) {
       Send_Tune_Err();
+      RelayTune_Stop(&g_tune);
     }
 
     control = u;
@@ -253,6 +274,19 @@ void Control_Loop(float Ts)
 
 
   actual = Motor_Update(&motor, control, Ts);
+
+  if (g_ai_tune.active) {
+    float Kp = 0, Ki = 0, Kd = 0;
+    int res = AITune_Update(&g_ai_tune, &g_ai_cfg, actual, t_sec, &Kp, &Ki, &Kd);
+
+    if (res == 1) {
+      // Send_AITune_Ok() was already transmitted inside AITune_Update().
+      pid.Kp = Kp; pid.Ki = Ki; pid.Kd = Kd;
+    }
+    else if (res == -1) {
+      Send_Tune_Err();
+    }
+  }
 
   CDC_Collect_TargetActual(target,actual);
   // use sp in your PID
@@ -411,6 +445,7 @@ int main(void)
   MX_USB_DEVICE_Init();
   MX_TIM4_Init();
   MX_TIM3_Init();
+  MX_CRC_Init();
   /* USER CODE BEGIN 2 */
   Init_App();
   HAL_TIM_Base_Start_IT(&htim4);
@@ -426,7 +461,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-
+    // AI-Tuner is driven by the TUNE=AI CDC command and runs inside
+    // Control_Loop() / AITune_Update(); nothing needed here.
   }
   /* USER CODE END 3 */
 }
@@ -474,6 +510,32 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief CRC Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_CRC_Init(void)
+{
+
+  /* USER CODE BEGIN CRC_Init 0 */
+
+  /* USER CODE END CRC_Init 0 */
+
+  /* USER CODE BEGIN CRC_Init 1 */
+
+  /* USER CODE END CRC_Init 1 */
+  hcrc.Instance = CRC;
+  if (HAL_CRC_Init(&hcrc) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN CRC_Init 2 */
+
+  /* USER CODE END CRC_Init 2 */
+
 }
 
 /**

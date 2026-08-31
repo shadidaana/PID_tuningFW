@@ -19,6 +19,7 @@ void RelayTune_Init(RelayTuneConfig *cfg)
   cfg->pv_max = 360.0f;
   cfg->setpoint = 0.0f;
   cfg->cycles = 6;
+  cfg->rule = TUNE_RULE_TL;
 }
 
 void RelayTune_Start(RelayTuneState *st)
@@ -122,6 +123,26 @@ void TL_FromKuPu(float Ku, float Pu, float *Kp, float *Ki, float *Kd)
   float Td = Pu / 6.3f;
   *Ki = *Kp / Ti;
   *Kd = *Kp * Td;
+}
+
+// Classic Ziegler-Nichols closed-loop (ultimate-gain) rule, applied to the
+// Ku/Pu estimated by the same relay experiment used for TL_FromKuPu.
+void ZN_FromKuPu(float Ku, float Pu, float *Kp, float *Ki, float *Kd)
+{
+  *Kp = 0.6f * Ku;
+  float Ti = 0.5f * Pu;
+  float Td = 0.125f * Pu;
+  *Ki = *Kp / Ti;
+  *Kd = *Kp * Td;
+}
+
+void PID_FromKuPu(TuneRule rule, float Ku, float Pu, float *Kp, float *Ki, float *Kd)
+{
+  if (rule == TUNE_RULE_ZN) {
+    ZN_FromKuPu(Ku, Pu, Kp, Ki, Kd);
+  } else {
+    TL_FromKuPu(Ku, Pu, Kp, Ki, Kd);
+  }
 }
 
 void Send_Tune_Start(void)

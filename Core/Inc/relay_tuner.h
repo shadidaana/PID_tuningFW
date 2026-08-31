@@ -10,6 +10,13 @@
 
 #include <stdint.h>
 
+// Selects which formula is used to convert the relay-test results
+// (Ku, Pu) into PID gains. The relay experiment itself (RelayTune_Update)
+// is identical for both rules; only the Ku/Pu -> Kp/Ki/Kd conversion differs.
+typedef enum {
+  TUNE_RULE_TL = 0,  // Tyreus-Luyben
+  TUNE_RULE_ZN = 1   // Ziegler-Nichols (closed-loop / ultimate-gain)
+} TuneRule;
 
 typedef struct {
   float d_pct;      // relay amplitude in % of FS (default 7)
@@ -19,6 +26,7 @@ typedef struct {
   float pv_max;     // PV maximum
   float setpoint;   // fixed setpoint for tune
   uint8_t cycles;   // number of full cycles to measure (default 6)
+  TuneRule rule;     // which formula to apply to Ku/Pu once the test completes
 } RelayTuneConfig;
 
 typedef struct {
@@ -51,8 +59,11 @@ int RelayTune_Update(
     float *Pu);
 
 void TL_FromKuPu(float Ku, float Pu, float *Kp, float *Ki, float *Kd);
+void ZN_FromKuPu(float Ku, float Pu, float *Kp, float *Ki, float *Kd);
+
+// Dispatches to TL_FromKuPu or ZN_FromKuPu based on rule.
+void PID_FromKuPu(TuneRule rule, float Ku, float Pu, float *Kp, float *Ki, float *Kd);
 
 
 
 #endif /* INC_RELAY_TUNER_H_ */
-
